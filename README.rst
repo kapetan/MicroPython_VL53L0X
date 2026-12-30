@@ -72,11 +72,29 @@ The modes are ``MEASURE_READY``, ``CROSSED_LOW`` (closer than the low threshold)
   measurement that's still past the threshold.
 * With ``MEASURE_READY``, ``range`` waits for a new measurement in continuous mode. In the
   other modes the sensor has no flag for that, so ``range`` returns the latest one.
-* The sensor can only compare ranges up to about 254mm reliably. ST documents this in
-  `UM2039 <https://www.st.com/resource/en/user_manual/dm00279088.pdf>`_, section 6.8.
-  ``CROSSED_LOW`` works with thresholds up to 254mm. ``CROSSED_HIGH`` and ``CROSSED_OUT``
-  can miss anything further away than that, whatever the threshold. For longer ranges, use
-  ``MEASURE_READY`` and compare the range yourself.
+* Set the mode and thresholds before ``start_continuous()``. To change them, stop and start
+  again.
+* Ranges above 254mm need a patch, see below.
+
+Interrupts above 254mm
+----------------------
+
+The sensor can't reliably compare ranges above 254mm by itself. ST documents this in
+`UM2039 <https://www.st.com/resource/en/user_manual/dm00279088.pdf>`_, section 6.8. One of
+their employees `explains <https://community.st.com/imaging-sensors-49/gpio-use-of-vl53l0x-66666>`__
+that the threshold was "programmed as a byte not an integer", and that anything above that
+`needs a software patch <https://community.st.com/mems-sensors-48/vl53l0x-2ma-current-consumption-when-gpio1-interrupt-is-configured-66490>`__.
+
+``start_continuous()`` loads that patch when it's needed: for ``CROSSED_HIGH``,
+``CROSSED_OUT``, and for ``CROSSED_LOW`` with a threshold above 255mm. These are the same
+cases as in ST's own driver. ``stop_continuous()`` turns it off again. It has some downsides:
+
+* Starting blocks for longer, as it's another 145 register writes.
+* Ranges read about 12mm shorter (measured on one sensor, at 15cm and 55cm).
+* According to ST, the sensor can't use its low power mode with the patch.
+* It's only for continuous mode. For single measurements, the limit is always 254mm.
+
+To avoid the patch, use ``MEASURE_READY`` and compare the range yourself.
 
 Asyncio
 =======

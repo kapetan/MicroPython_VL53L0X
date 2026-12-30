@@ -119,6 +119,52 @@ class GpioConfig:  # pylint: disable=too-few-public-methods
     MEASURE_READY = const(4)  # every new measurement
 
 
+# ST's patch for threshold interrupts above 254mm.
+#
+# Why: the sensor can't reliably compare ranges above 254mm by itself.
+# - ST's UM2039, section 6.8, documents the limit, and that their driver loads "specific
+#   tuning parameters" to get past it, in continuous mode only:
+#   https://www.st.com/resource/en/user_manual/dm00279088.pdf
+# - An ST employee says that the threshold "was programmed as a byte not an integer":
+#   https://community.st.com/imaging-sensors-49/gpio-use-of-vl53l0x-66666
+#   and that above 255mm "a software patch is required", which rules out low power mode:
+#   https://community.st.com/mems-sensors-48/vl53l0x-2ma-current-consumption-when-gpio1-interrupt-is-configured-66490
+# - What we measured fits with the sensor comparing the high and low bytes of the range in
+#   mm separately, and only signalling if both are past the threshold. For example, at
+#   562mm (2 * 256 + 50) it missed a low threshold of 800mm (3 * 256 + 32).
+#
+# What: ST doesn't document the contents. It writes 124 consecutive bytes to a hidden
+# register page (0x0E), some more settings to page 0x04, and then sets register 0x70 there,
+# which seems to enable it. Clearing that is how ST's driver turns it off.
+#
+# When: see _needs_threshold_patch().
+#
+# From vl53l0x_interrupt_threshold_settings.h in ST's VL53L0X api 1.0.4 (STSW-IMG005):
+#
+# Register, value, register, value...
+_THRESHOLD_PATCH = (
+    b"\xff\x00\x80\x01\xff\x01\x00\x00\xff\x01\x4f\x02\xff\x0e\x00\x03"
+    b"\x01\x84\x02\x0a\x03\x03\x04\x08\x05\xc8\x06\x03\x07\x8d\x08\x08"
+    b"\x09\xc6\x0a\x01\x0b\x02\x0c\x00\x0d\xd5\x0e\x18\x0f\x12\x10\x01"
+    b"\x11\x82\x12\x00\x13\xd5\x14\x18\x15\x13\x16\x03\x17\x86\x18\x0a"
+    b"\x19\x09\x1a\x08\x1b\xc2\x1c\x03\x1d\x8f\x1e\x0a\x1f\x06\x20\x01"
+    b"\x21\x02\x22\x00\x23\xd5\x24\x18\x25\x22\x26\x01\x27\x82\x28\x00"
+    b"\x29\xd5\x2a\x18\x2b\x0b\x2c\x28\x2d\x78\x2e\x28\x2f\x91\x30\x00"
+    b"\x31\x0b\x32\x00\x33\x0b\x34\x00\x35\xa1\x36\x00\x37\xa0\x38\x00"
+    b"\x39\x04\x3a\x28\x3b\x30\x3c\x0c\x3d\x04\x3e\x0f\x3f\x79\x40\x28"
+    b"\x41\x1e\x42\x2f\x43\x87\x44\x00\x45\x0b\x46\x00\x47\x0b\x48\x00"
+    b"\x49\xa7\x4a\x00\x4b\xa6\x4c\x00\x4d\x04\x4e\x01\x4f\x00\x50\x00"
+    b"\x51\x80\x52\x09\x53\x08\x54\x01\x55\x00\x56\x0f\x57\x79\x58\x09"
+    b"\x59\x05\x5a\x00\x5b\x60\x5c\x05\x5d\xd1\x5e\x0c\x5f\x3c\x60\x00"
+    b"\x61\xd0\x62\x0b\x63\x03\x64\x28\x65\x10\x66\x2a\x67\x39\x68\x0b"
+    b"\x69\x02\x6a\x28\x6b\x10\x6c\x2a\x6d\x61\x6e\x0c\x6f\x00\x70\x0f"
+    b"\x71\x79\x72\x00\x73\x0b\x74\x00\x75\x0b\x76\x00\x77\xa1\x78\x00"
+    b"\x79\xa0\x7a\x00\x7b\x04\xff\x04\x79\x1d\x7b\x27\x96\x0e\x97\xfe"
+    b"\x98\x03\x99\xef\x9a\x02\x9b\x44\x73\x07\x70\x01\xff\x01\x00\x01"
+    b"\xff\x00"
+)
+
+
 def _decode_timeout(val):
     # format: "(LSByte * 2^MSByte) + 1"
     return float(val & 0xFF) * (2**((val & 0xFF00) >> 8)) + 1
@@ -166,6 +212,7 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
         self._continuous_mode = False
         self._shot_started = False
         self._gpio_mode = GpioConfig.MEASURE_READY
+        self._threshold_patch = False
         self._cycle_ms = 0
         self._first_result_at = 0
         self._first_result_done = False
@@ -673,6 +720,13 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
         self._wait_ready()
         return self._read_result()
 
+    def _needs_threshold_patch(self):
+        # Same conditions as VL53L0X_CheckAndLoadInterruptSettings() in vl53l0x_api.c, from
+        # ST's api. High thresholds always need it, as it's the range that's too big then.
+        if self._gpio_mode == GpioConfig.CROSSED_LOW:
+            return self.get_thresholds()[0] > 255
+        return self._gpio_mode in (GpioConfig.CROSSED_HIGH, GpioConfig.CROSSED_OUT)
+
     def start_continuous(self, period_ms = 0):
         """Start continuous ranging measurements. If period_ms (optional) is 0 or not
         given, continuous back-to-back mode is used (the sensor takes measurements as
@@ -694,6 +748,13 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
             (0x80, 0x00),
         ):
             self._write_u8(pair[0], pair[1])
+
+        if self._needs_threshold_patch():
+            for i in range(0, len(_THRESHOLD_PATCH), 2):
+                self._write_u8(
+                    _THRESHOLD_PATCH[i], _THRESHOLD_PATCH[i + 1]
+                )
+            self._threshold_patch = True
 
         # The budget can be a float, but ticks_add() and sleep_ms() need ints
         self._cycle_ms = int(self._measurement_timing_budget_us) // 1000 + period_ms + 5
@@ -728,6 +789,11 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
         ):
             self._write_u8(pair[0], pair[1])
 
+        if self._threshold_patch:
+            for pair in ((0xFF, 0x04), (0x70, 0x00), (0xFF, 0x00), (0x80, 0x00)):
+                self._write_u8(pair[0], pair[1])
+            self._threshold_patch = False
+
         self._continuous_mode = False
         self._shot_started = False
 
@@ -757,6 +823,9 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
     def set_gpio_config(self, mode, polarity_high=False):
         """Choose what the GPIO1 pin signals.
 
+        For the threshold modes, call this and `set_thresholds` before
+        `start_continuous`, which patches the sensor if they need it.
+
         :param int mode: One of the `GpioConfig` values.
         :param bool polarity_high: True for active high, default is active low.
         """
@@ -778,8 +847,8 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
     def set_thresholds(self, low, high):
         """Set the interrupt thresholds, in whole millimeters. Rounds down to 2mm.
 
-        The sensor only compares ranges up to about 254mm reliably, see section 6.8 of
-        ST's UM2039: https://www.st.com/resource/en/user_manual/dm00279088.pdf
+        Call this before `start_continuous`, which patches the sensor if needed. For single
+        measurements, thresholds only work up to 254mm.
         """
         self._write_u16(_SYSTEM_THRESH_LOW, (low >> 1) & 0x0FFF)
         self._write_u16(_SYSTEM_THRESH_HIGH, (high >> 1) & 0x0FFF)
