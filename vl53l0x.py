@@ -532,29 +532,7 @@ class VL53L0X:
             return self.read_range_continuous_millimeters()
         return self.read_range_single_millimeters()
 
-    # pylint: disable=invalid-name
-    def read_range_continuous_millimeters(self):
-        """Returns a range reading in millimeters when continuous mode is active.
-        """
-        # Adapted from readRangeContinuousMillimeters in pololu code at:
-        #   https://github.com/pololu/vl53l0x-arduino/blob/master/VL53L0X.cpp
-        start = time.ticks_ms()
-        while (self._read_u8(_RESULT_INTERRUPT_STATUS) & 0x07) == 0:
-            if (
-                self.io_timeout_ms > 0
-                and time.ticks_diff(time.ticks_ms(), start) >= self.io_timeout_ms
-            ):
-                raise RuntimeError("Timeout waiting for VL53L0X!")
-        # assumptions: Linearity Corrective Gain is 1000 (default)
-        # fractional ranging is not enabled
-        range_mm = self._read_u16(_RESULT_RANGE_STATUS + 10)
-        self._write_u8(_SYSTEM_INTERRUPT_CLEAR, 0x01)
-        return range_mm
-
-    def read_range_single_millimeters(self):
-        """Perform a single reading of the range for an object in front of
-        the sensor and return the distance in millimeters.
-        """
+    def _start_single(self):
         # Adapted from readRangeSingleMillimeters in pololu code at:
         #   https://github.com/pololu/vl53l0x-arduino/blob/master/VL53L0X.cpp
         for pair in (
@@ -568,15 +546,45 @@ class VL53L0X:
             (_SYSRANGE_START, 0x01),
         ):
             self._write_u8(pair[0], pair[1])
+
+    def _check_timeout(self, start):
+        if (
+            self.io_timeout_ms > 0
+            and time.ticks_diff(time.ticks_ms(), start) >= self.io_timeout_ms
+        ):
+            raise RuntimeError("Timeout waiting for VL53L0X!")
+
+    def _read_result(self):
+        # assumptions: Linearity Corrective Gain is 1000 (default)
+        # fractional ranging is not enabled
+        range_mm = self._read_u16(_RESULT_RANGE_STATUS + 10)
+        self._write_u8(_SYSTEM_INTERRUPT_CLEAR, 0x01)
+        return range_mm
+
+    # pylint: disable=invalid-name
+    def read_range_continuous_millimeters(self):
+        """Returns a range reading in millimeters when continuous mode is active.
+        """
+        # Adapted from readRangeContinuousMillimeters in pololu code at:
+        #   https://github.com/pololu/vl53l0x-arduino/blob/master/VL53L0X.cpp
+        start = time.ticks_ms()
+        while (self._read_u8(_RESULT_INTERRUPT_STATUS) & 0x07) == 0:
+            self._check_timeout(start)
+        return self._read_result()
+
+    def read_range_single_millimeters(self):
+        """Perform a single reading of the range for an object in front of
+        the sensor and return the distance in millimeters.
+        """
+        self._start_single()
         start = time.ticks_ms()
         while (self._read_u8(_SYSRANGE_START) & 0x01) > 0:
-            if (
-                self.io_timeout_ms > 0
-                and time.ticks_diff(time.ticks_ms(), start) >= self.io_timeout_ms
-            ):
-                raise RuntimeError("Timeout waiting for VL53L0X!")
+            self._check_timeout(start)
 
-        return self.read_range_continuous_millimeters()
+        start = time.ticks_ms()
+        while (self._read_u8(_RESULT_INTERRUPT_STATUS) & 0x07) == 0:
+            self._check_timeout(start)
+        return self._read_result()
 
     def start_continuous(self, period_ms = 0):
         """Start continuous ranging measurements. If period_ms (optional) is 0 or not
