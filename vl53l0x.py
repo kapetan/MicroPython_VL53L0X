@@ -562,6 +562,18 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
         ):
             self._write_u8(pair[0], pair[1])
 
+    def _data_ready(self):
+        # The interrupt status only reports the event that the gpio is configured
+        # for, so it's only a "new sample" flag with MEASURE_READY. The range status
+        # works in all gpio modes, but only for single measurements: in continuous
+        # mode it just blips between back-to-back measurements.
+        # So there's no usable flag for continuous mode with threshold interrupts.
+        if self._continuous_mode:
+            return (self._read_u8(_RESULT_INTERRUPT_STATUS) & 0x07) != 0
+        return (self._read_u8(_SYSRANGE_START) & 0x01) == 0 and (
+            self._read_u8(_RESULT_RANGE_STATUS) & 0x01
+        ) != 0
+
     def _have_first_result(self):
         # In continuous mode, the results are junk until the first measurement is done
         if not self._first_result_done:
@@ -576,6 +588,11 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
             and time.ticks_diff(time.ticks_ms(), start) >= self.io_timeout_ms
         ):
             raise RuntimeError("Timeout waiting for VL53L0X!")
+
+    def _wait_ready(self):
+        start = time.ticks_ms()
+        while not self._data_ready():
+            self._check_timeout(start)
 
     def _read_result(self):
         # assumptions: Linearity Corrective Gain is 1000 (default)
@@ -596,13 +613,8 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
         # Adapted from readRangeContinuousMillimeters in pololu code at:
         #   https://github.com/pololu/vl53l0x-arduino/blob/master/VL53L0X.cpp
         if self._gpio_mode == GpioConfig.MEASURE_READY:
-            # The range status is no use here, as it only blips between back-to-back
-            # measurements.
-            start = time.ticks_ms()
-            while (self._read_u8(_RESULT_INTERRUPT_STATUS) & 0x07) == 0:
-                self._check_timeout(start)
+            self._wait_ready()
         else:
-            # There's no flag for a new measurement in the other modes
             while not self._have_first_result():
                 time.sleep_ms(1)
         return self._read_result()
@@ -612,15 +624,7 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
         the sensor and return the distance in millimeters.
         """
         self._start_single()
-        start = time.ticks_ms()
-        while (self._read_u8(_SYSRANGE_START) & 0x01) > 0:
-            self._check_timeout(start)
-
-        # The interrupt status only reports the event that the gpio is configured for, but
-        # the range status always reports the end of a single measurement.
-        start = time.ticks_ms()
-        while (self._read_u8(_RESULT_RANGE_STATUS) & 0x01) == 0:
-            self._check_timeout(start)
+        self._wait_ready()
         return self._read_result()
 
     def start_continuous(self, period_ms = 0):
