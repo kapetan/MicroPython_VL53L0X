@@ -109,7 +109,7 @@ _VCSEL_PERIOD_PRE_RANGE = const(0)
 _VCSEL_PERIOD_FINAL_RANGE = const(1)
 
 
-class GpioConfig:
+class GpioConfig:  # pylint: disable=too-few-public-methods
     """What the GPIO1 pin signals, for `VL53L0X.set_gpio_config`"""
 
     OFF = const(0)
@@ -148,7 +148,7 @@ def _timeout_microseconds_to_mclks(timeout_period_us, vcsel_period_pclks):
     return ((timeout_period_us * 1000) + (macro_period_ns // 2)) // macro_period_ns
 
 
-class VL53L0X:
+class VL53L0X:  # pylint: disable=too-many-instance-attributes
     """Driver for the VL53L0X distance sensor."""
 
     # Class-level buffer for reading and writing data with the sensor.
