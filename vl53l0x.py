@@ -581,8 +581,10 @@ class VL53L0X:
         while (self._read_u8(_SYSRANGE_START) & 0x01) > 0:
             self._check_timeout(start)
 
+        # The interrupt status only reports the event that the gpio is configured for, but
+        # the range status always reports the end of a single measurement.
         start = time.ticks_ms()
-        while (self._read_u8(_RESULT_INTERRUPT_STATUS) & 0x07) == 0:
+        while (self._read_u8(_RESULT_RANGE_STATUS) & 0x01) == 0:
             self._check_timeout(start)
         return self._read_result()
 
