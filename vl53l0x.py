@@ -164,6 +164,7 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
         self._address = address
         self.io_timeout_ms = io_timeout_ms
         self._continuous_mode = False
+        self._shot_started = False
         self._gpio_mode = GpioConfig.MEASURE_READY
         self._cycle_ms = 0
         self._first_result_at = 0
@@ -543,6 +544,49 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
             return self.read_range_continuous_millimeters()
         return self.read_range_single_millimeters()
 
+    def latest(self):
+        """The most recent range in millimeters, in continuous mode, without waiting.
+
+        Returns None if there isn't one yet, or if not in continuous mode. Repeated
+        calls can return the same measurement.
+        """
+        if not self._continuous_mode or not self._have_first_result():
+            return None
+        return self._read_result()
+
+    async def read(self, poll_ms=5):
+        """Wait for a new measurement, without blocking other tasks, and return the
+        range in millimeters. Works in both single and continuous mode.
+
+        Only use from one task at a time.
+        """
+        import asyncio  # pylint: disable=import-outside-toplevel
+
+        if self._continuous_mode and self._gpio_mode != GpioConfig.MEASURE_READY:
+            # No flag to wait for, but this is long enough for a new one to finish
+            await asyncio.sleep_ms(self._cycle_ms)
+        else:
+            # If an earlier read() was cancelled, pick up its measurement
+            if not self._continuous_mode and not self._shot_started:
+                self._start_single()
+            start = time.ticks_ms()
+            while not self._data_ready():
+                self._check_timeout(start)
+                await asyncio.sleep_ms(poll_ms)
+        return self._read_result()
+
+    def read_sync(self):
+        """Like read(), but blocks everything while it waits. For code that doesn't
+        use asyncio.
+        """
+        if self._continuous_mode and self._gpio_mode != GpioConfig.MEASURE_READY:
+            time.sleep_ms(self._cycle_ms)
+        else:
+            if not self._continuous_mode and not self._shot_started:
+                self._start_single()
+            self._wait_ready()
+        return self._read_result()
+
     def _clear_interrupt(self):
         self._write_u8(_SYSTEM_INTERRUPT_CLEAR, 0x01)
 
@@ -561,6 +605,7 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
             (_SYSRANGE_START, 0x01),
         ):
             self._write_u8(pair[0], pair[1])
+        self._shot_started = True
 
     def _data_ready(self):
         # The interrupt status only reports the event that the gpio is configured
@@ -599,6 +644,7 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
         # fractional ranging is not enabled
         range_mm = self._read_u16(_RESULT_RANGE_STATUS + 10)
         self._first_result_done = True
+        self._shot_started = False
         self._clear_interrupt()
         return range_mm
 
@@ -683,6 +729,7 @@ class VL53L0X:  # pylint: disable=too-many-instance-attributes
             self._write_u8(pair[0], pair[1])
 
         self._continuous_mode = False
+        self._shot_started = False
 
     def set_address(self, new_address):
         """Set a new I2C address to the instantaited object. This is only called when using

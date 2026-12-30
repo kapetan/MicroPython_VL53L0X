@@ -78,6 +78,66 @@ The modes are ``MEASURE_READY``, ``CROSSED_LOW`` (closer than the low threshold)
   can miss anything further away than that, whatever the threshold. For longer ranges, use
   ``MEASURE_READY`` and compare the range yourself.
 
+Asyncio
+=======
+
+``range`` blocks until the measurement is done. With asyncio, use ``read()`` instead, and
+other tasks keep running in the meantime:
+
+.. code-block:: python
+
+    import asyncio
+    import machine
+    import vl53l0x
+
+    async def main():
+        i2c = machine.I2C(1, freq=400000)
+        vl53 = vl53l0x.VL53L0X(i2c)
+        while True:
+            print("Range: {0}mm".format(await vl53.read()))
+
+    asyncio.run(main())
+
+``read()`` always waits for a new measurement. In continuous mode there's also
+``latest()``, which immediately returns the most recent one, or ``None`` if the first one
+isn't done yet.
+
+Without asyncio, use ``read_sync()``. It's the same as ``read()``, but blocks. Everything
+else, including ``latest()``, is a normal function that works with or without asyncio.
+
+To sleep until something is in range, combine ``latest()`` with an interrupt:
+
+.. code-block:: python
+
+    import asyncio
+    import machine
+    import vl53l0x
+
+    async def main():
+        flag = asyncio.ThreadSafeFlag()
+        # Whichever pin the sensor's GPIO1 is connected to
+        gpio1 = machine.Pin(17, machine.Pin.IN, machine.Pin.PULL_UP)
+        gpio1.irq(trigger=machine.Pin.IRQ_FALLING, handler=lambda pin: flag.set())
+
+        i2c = machine.I2C(1, freq=400000)
+        vl53 = vl53l0x.VL53L0X(i2c)
+        vl53.set_thresholds(200, 400)
+        vl53.set_gpio_config(vl53l0x.GpioConfig.CROSSED_LOW)
+        flag.clear()  # setting up the sensor can trigger the pin
+        vl53.start_continuous()
+
+        while True:
+            await flag.wait()
+            print("Something at {0}mm".format(vl53.latest()))
+
+    asyncio.run(main())
+
+* ``read()`` needs MicroPython 1.21 or newer, for the ``asyncio`` module.
+* With ``MEASURE_READY``, use either ``read()`` or ``latest()``, not both at once.
+  ``latest()`` takes the "new measurement" flag that ``read()`` is waiting for.
+* I2C transfers and the constructor still block. Continuous mode has the least overhead
+  per reading.
+
 Build
 =====
 
@@ -95,3 +155,5 @@ Usage Examples
 
 * `examples/vl53l0x_simpletest.py <https://github.com/kapetan/MicroPython_VL53L0X/blob/master/examples/vl53l0x_simpletest.py>`_: print the range every second
 * `examples/vl53l0x_interrupt.py <examples/vl53l0x_interrupt.py>`_: interrupt when something is close
+* `examples/vl53l0x_asyncio.py <examples/vl53l0x_asyncio.py>`_: read the range while other tasks run
+* `examples/vl53l0x_asyncio_interrupt.py <examples/vl53l0x_asyncio_interrupt.py>`_: sleep until something is close
