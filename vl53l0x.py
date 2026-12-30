@@ -109,6 +109,16 @@ _VCSEL_PERIOD_PRE_RANGE = const(0)
 _VCSEL_PERIOD_FINAL_RANGE = const(1)
 
 
+class GpioConfig:  # pylint: disable=too-few-public-methods
+    """What the GPIO1 pin signals, for `VL53L0X.set_gpio_config`"""
+
+    OFF = const(0)
+    CROSSED_LOW = const(1)  # range < low threshold
+    CROSSED_HIGH = const(2)  # range > high threshold
+    CROSSED_OUT = const(3)  # range < low threshold, or > high threshold
+    MEASURE_READY = const(4)  # every new measurement
+
+
 def _decode_timeout(val):
     # format: "(LSByte * 2^MSByte) + 1"
     return float(val & 0xFF) * (2**((val & 0xFF00) >> 8)) + 1
@@ -138,7 +148,7 @@ def _timeout_microseconds_to_mclks(timeout_period_us, vcsel_period_pclks):
     return ((timeout_period_us * 1000) + (macro_period_ns // 2)) // macro_period_ns
 
 
-class VL53L0X:
+class VL53L0X:  # pylint: disable=too-many-instance-attributes
     """Driver for the VL53L0X distance sensor."""
 
     # Class-level buffer for reading and writing data with the sensor.
@@ -154,6 +164,10 @@ class VL53L0X:
         self._address = address
         self.io_timeout_ms = io_timeout_ms
         self._continuous_mode = False
+        self._gpio_mode = GpioConfig.MEASURE_READY
+        self._cycle_ms = 0
+        self._first_result_at = 0
+        self._first_result_done = False
         # Check identification registers for expected values.
         # From section 3.2 of the datasheet.
         if (
@@ -299,12 +313,9 @@ class VL53L0X:
         ):
             self._write_u8(pair[0], pair[1])
 
-        self._write_u8(_SYSTEM_INTERRUPT_CONFIG_GPIO, 0x04)
-        gpio_hv_mux_active_high = self._read_u8(_GPIO_HV_MUX_ACTIVE_HIGH)
-        self._write_u8(
-            _GPIO_HV_MUX_ACTIVE_HIGH, gpio_hv_mux_active_high & ~0x10
+        self.set_gpio_config(
+            GpioConfig.MEASURE_READY, polarity_high=False
         )  # active low
-        self._write_u8(_SYSTEM_INTERRUPT_CLEAR, 0x01)
         self._measurement_timing_budget_us = self.measurement_timing_budget
         self._write_u8(_SYSTEM_SEQUENCE_CONFIG, 0xE8)
         self.measurement_timing_budget = self._measurement_timing_budget_us
@@ -532,29 +543,11 @@ class VL53L0X:
             return self.read_range_continuous_millimeters()
         return self.read_range_single_millimeters()
 
-    # pylint: disable=invalid-name
-    def read_range_continuous_millimeters(self):
-        """Returns a range reading in millimeters when continuous mode is active.
-        """
-        # Adapted from readRangeContinuousMillimeters in pololu code at:
-        #   https://github.com/pololu/vl53l0x-arduino/blob/master/VL53L0X.cpp
-        start = time.ticks_ms()
-        while (self._read_u8(_RESULT_INTERRUPT_STATUS) & 0x07) == 0:
-            if (
-                self.io_timeout_ms > 0
-                and time.ticks_diff(time.ticks_ms(), start) >= self.io_timeout_ms
-            ):
-                raise RuntimeError("Timeout waiting for VL53L0X!")
-        # assumptions: Linearity Corrective Gain is 1000 (default)
-        # fractional ranging is not enabled
-        range_mm = self._read_u16(_RESULT_RANGE_STATUS + 10)
+    def _clear_interrupt(self):
         self._write_u8(_SYSTEM_INTERRUPT_CLEAR, 0x01)
-        return range_mm
 
-    def read_range_single_millimeters(self):
-        """Perform a single reading of the range for an object in front of
-        the sensor and return the distance in millimeters.
-        """
+    def _start_single(self):
+        self._clear_interrupt()
         # Adapted from readRangeSingleMillimeters in pololu code at:
         #   https://github.com/pololu/vl53l0x-arduino/blob/master/VL53L0X.cpp
         for pair in (
@@ -568,15 +561,67 @@ class VL53L0X:
             (_SYSRANGE_START, 0x01),
         ):
             self._write_u8(pair[0], pair[1])
+
+    def _have_first_result(self):
+        # In continuous mode, the results are junk until the first measurement is done
+        if not self._first_result_done:
+            self._first_result_done = (
+                self._read_u8(_RESULT_INTERRUPT_STATUS) & 0x07
+            ) != 0 or time.ticks_diff(time.ticks_ms(), self._first_result_at) >= 0
+        return self._first_result_done
+
+    def _check_timeout(self, start):
+        if (
+            self.io_timeout_ms > 0
+            and time.ticks_diff(time.ticks_ms(), start) >= self.io_timeout_ms
+        ):
+            raise RuntimeError("Timeout waiting for VL53L0X!")
+
+    def _read_result(self):
+        # assumptions: Linearity Corrective Gain is 1000 (default)
+        # fractional ranging is not enabled
+        range_mm = self._read_u16(_RESULT_RANGE_STATUS + 10)
+        self._first_result_done = True
+        self._clear_interrupt()
+        return range_mm
+
+    # pylint: disable=invalid-name
+    def read_range_continuous_millimeters(self):
+        """Returns a range reading in millimeters when continuous mode is active.
+
+        With the gpio set to MEASURE_READY (the default), this waits for a new
+        measurement. In any other gpio mode it returns the latest measurement, and
+        only waits if the first one hasn't finished yet.
+        """
+        # Adapted from readRangeContinuousMillimeters in pololu code at:
+        #   https://github.com/pololu/vl53l0x-arduino/blob/master/VL53L0X.cpp
+        if self._gpio_mode == GpioConfig.MEASURE_READY:
+            # The range status is no use here, as it only blips between back-to-back
+            # measurements.
+            start = time.ticks_ms()
+            while (self._read_u8(_RESULT_INTERRUPT_STATUS) & 0x07) == 0:
+                self._check_timeout(start)
+        else:
+            # There's no flag for a new measurement in the other modes
+            while not self._have_first_result():
+                time.sleep_ms(1)
+        return self._read_result()
+
+    def read_range_single_millimeters(self):
+        """Perform a single reading of the range for an object in front of
+        the sensor and return the distance in millimeters.
+        """
+        self._start_single()
         start = time.ticks_ms()
         while (self._read_u8(_SYSRANGE_START) & 0x01) > 0:
-            if (
-                self.io_timeout_ms > 0
-                and time.ticks_diff(time.ticks_ms(), start) >= self.io_timeout_ms
-            ):
-                raise RuntimeError("Timeout waiting for VL53L0X!")
+            self._check_timeout(start)
 
-        return self.read_range_continuous_millimeters()
+        # The interrupt status only reports the event that the gpio is configured for, but
+        # the range status always reports the end of a single measurement.
+        start = time.ticks_ms()
+        while (self._read_u8(_RESULT_RANGE_STATUS) & 0x01) == 0:
+            self._check_timeout(start)
+        return self._read_result()
 
     def start_continuous(self, period_ms = 0):
         """Start continuous ranging measurements. If period_ms (optional) is 0 or not
@@ -585,6 +630,8 @@ class VL53L0X:
         inter-measurement period in milliseconds determining how often the sensor
         takes a measurement.
         """
+        # A leftover interrupt would look like our first result
+        self._clear_interrupt()
         # Adapted from startContinuous in pololu code at:
         #   https://github.com/pololu/vl53l0x-arduino/blob/master/VL53L0X.cpp
         for pair in (
@@ -598,6 +645,9 @@ class VL53L0X:
         ):
             self._write_u8(pair[0], pair[1])
 
+        # The budget can be a float, but ticks_add() and sleep_ms() need ints
+        self._cycle_ms = int(self._measurement_timing_budget_us) // 1000 + period_ms + 5
+
         if period_ms != 0:
             osc_calibrate_val = self._read_u16(_OSC_CALIBRATE_VAL)
 
@@ -609,6 +659,8 @@ class VL53L0X:
         else:
             self._write_u8(_SYSRANGE_START, 0x02)
 
+        self._first_result_at = time.ticks_add(time.ticks_ms(), self._cycle_ms)
+        self._first_result_done = False
         self._continuous_mode = True
 
     def stop_continuous(self):
@@ -644,3 +696,39 @@ class VL53L0X:
         """
         self._write_u8(_I2C_SLAVE_DEVICE_ADDRESS, new_address & 0x7F)
         self._address = new_address
+
+    def get_gpio_config(self):
+        """Returns the current GPIO1 setup, as (mode, polarity_high)"""
+        mode = self._read_u8(_SYSTEM_INTERRUPT_CONFIG_GPIO) & 0x07
+        polarity_high = (self._read_u8(_GPIO_HV_MUX_ACTIVE_HIGH) & 0x10) != 0
+        return (mode, polarity_high)
+
+    def set_gpio_config(self, mode, polarity_high=False):
+        """Choose what the GPIO1 pin signals.
+
+        :param int mode: One of the `GpioConfig` values.
+        :param bool polarity_high: True for active high, default is active low.
+        """
+        self._gpio_mode = mode & 0x07
+        self._write_u8(_SYSTEM_INTERRUPT_CONFIG_GPIO, self._gpio_mode)
+        reg = self._read_u8(_GPIO_HV_MUX_ACTIVE_HIGH) & ~0x10
+        if polarity_high:
+            reg |= 0x10
+        self._write_u8(_GPIO_HV_MUX_ACTIVE_HIGH, reg)
+        self._clear_interrupt()
+
+    def get_thresholds(self):
+        """Returns the interrupt thresholds in millimeters, as (low, high)"""
+        # The sensor works in units of 2mm
+        low = self._read_u16(_SYSTEM_THRESH_LOW) & 0x0FFF
+        high = self._read_u16(_SYSTEM_THRESH_HIGH) & 0x0FFF
+        return (low * 2, high * 2)
+
+    def set_thresholds(self, low, high):
+        """Set the interrupt thresholds, in whole millimeters. Rounds down to 2mm.
+
+        The sensor only compares ranges up to about 254mm reliably, see section 6.8 of
+        ST's UM2039: https://www.st.com/resource/en/user_manual/dm00279088.pdf
+        """
+        self._write_u16(_SYSTEM_THRESH_LOW, (low >> 1) & 0x0FFF)
+        self._write_u16(_SYSTEM_THRESH_HIGH, (high >> 1) & 0x0FFF)
